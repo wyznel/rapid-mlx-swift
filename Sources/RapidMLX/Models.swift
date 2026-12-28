@@ -132,6 +132,22 @@ public struct ListModelResponse: Codable, Sendable, Equatable {
 
 // MARK: - Streaming
 
+/// Client-side timings for one streaming request, measured with a monotonic clock.
+public struct TTFTBenchmark: Sendable, Equatable {
+    /// Time spent building and encoding the streaming HTTP request.
+    public let requestPreparation: Duration
+
+    /// Time from dispatch to decoding the first chat chunk, including transport and server work.
+    public let firstChunkLatency: Duration
+
+    /// Total time from the start of request preparation to the first visible text fragment.
+    public let timeToFirstToken: Duration
+
+    /// The first content fragment containing non-whitespace text, with original spacing preserved.
+    /// A single streamed fragment may contain multiple model tokens.
+    public let firstToken: String
+}
+
 public struct ChatCompletionChunkDelta: Codable, Sendable, Equatable {
     public let role: ChatMessage.Role?
     public let content: String?

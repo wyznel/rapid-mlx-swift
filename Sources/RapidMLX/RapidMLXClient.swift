@@ -102,10 +102,58 @@ public actor RapidMLXClient {
         _ body: ChatCompletionRequest
     ) -> AsyncThrowingStream<ChatCompletionChunk, Error> {
         Self.makeStream { continuation in
-            try await self.consumeStream(body) { chunk in
+            let request = try self.streamingRequest(body)
+            try await self.consumeStream(request) { chunk in
                 continuation.yield(chunk)
+                return .continue
             }
         }
+    }
+
+    /// Measures time to first visible text for one chat, then cancels the remaining response.
+    public nonisolated func benchmarkTTFT(
+        _ messages: [ChatMessage],
+        model: String = "default"
+    ) async throws -> TTFTBenchmark {
+        try await benchmarkTTFT(ChatCompletionRequest(model: model, messages: messages))
+    }
+
+    /// Sends a separate streaming request and measures latency up to the first visible text.
+    ///
+    /// Uses the client's session, credentials and codecs. Role, reasoning-only and tool
+    /// deltas can establish first-chunk latency. Only non-whitespace content in the first
+    /// choice completes the benchmark. No tools are executed.
+    ///
+    /// - Throws: `RapidMLXError.streamingError` if the stream ends without visible text.
+    ///   Encoding, transport, HTTP and decoding failures propagate as in `chatStream`.
+    public nonisolated func benchmarkTTFT(_ body: ChatCompletionRequest) async throws -> TTFTBenchmark {
+        let clock = ContinuousClock()
+        let start = clock.now
+        let request = try streamingRequest(body)
+        let dispatch = clock.now
+        var firstChunk: ContinuousClock.Instant?
+        var result: TTFTBenchmark?
+
+        try await consumeStream(request) { chunk in
+            let received = clock.now
+            if firstChunk == nil { firstChunk = received }
+            guard let text = chunk.firstContentToken, text.contains(where: { !$0.isWhitespace }) else {
+                return .continue
+            }
+            result = TTFTBenchmark(
+                requestPreparation: start.duration(to: dispatch),
+                firstChunkLatency: dispatch.duration(to: firstChunk ?? received),
+                timeToFirstToken: start.duration(to: received),
+                firstToken: text
+            )
+            return .stop
+        }
+
+        try Task.checkCancellation()
+        guard let result else {
+            throw RapidMLXError.streamingError("Stream ended without visible text for TTFT measurement")
+        }
+        return result
     }
 
     private nonisolated func chatRequest(_ body: ChatCompletionRequest) throws -> URLRequest {
@@ -137,10 +185,7 @@ public actor RapidMLXClient {
         }
     }
 
-    private nonisolated func consumeStream(
-        _ body: ChatCompletionRequest,
-        onChunk: (ChatCompletionChunk) -> Void
-    ) async throws {
+    private nonisolated func streamingRequest(_ body: ChatCompletionRequest) throws -> URLRequest {
         try Task.checkCancellation()
         let streamBody = ChatCompletionRequest(
             model: body.model,
@@ -152,7 +197,15 @@ public actor RapidMLXClient {
         )
         var request = try chatRequest(streamBody)
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        return request
+    }
 
+    private enum StreamAction { case `continue`, stop }
+
+    private nonisolated func consumeStream(
+        _ request: URLRequest,
+        onChunk: (ChatCompletionChunk) -> StreamAction
+    ) async throws {
         let bytes: URLSession.AsyncBytes
         let response: URLResponse
         do {
@@ -179,7 +232,11 @@ public actor RapidMLXClient {
             try Task.checkCancellation()
             guard let event = try Self.parseSSELine(line, decoder: decoder) else { continue }
             switch event {
-            case .chunk(let chunk): onChunk(chunk)
+            case .chunk(let chunk):
+                if onChunk(chunk) == .stop {
+                    bytes.task.cancel()
+                    return
+                }
             case .done: return
             }
         }
@@ -285,7 +342,8 @@ public actor RapidMLXClient {
     ) async throws -> ChatMessage {
         var accumulator = ChunkAccumulator()
         var emittedToolCallsReady = false
-        try await consumeStream(body) { chunk in
+        let request = try streamingRequest(body)
+        try await consumeStream(request) { chunk in
             accumulator.append(chunk)
             if let token = chunk.firstContentToken {
                 continuation.yield(.content(token))
@@ -295,6 +353,7 @@ public actor RapidMLXClient {
                 continuation.yield(.toolCallsReady(calls))
                 emittedToolCallsReady = true
             }
+            return .continue
         }
 
         try Task.checkCancellation()

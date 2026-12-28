@@ -121,6 +121,14 @@ struct StreamingModelTests {
 }
 
 struct StreamingIntegrationTests {
+    @Test("TTFT measures the first visible fragment from Rapid-MLX", .enabled(if: RapidMLXIntegrationTests.isEnabled))
+    func firstTokenTiming() async throws {
+        let client = RapidMLXClient()
+        let sample = try await client.benchmarkTTFT([.user("Reply with the word ok")])
+        #expect(sample.firstToken.contains { !$0.isWhitespace })
+        #expect(sample.timeToFirstToken >= sample.requestPreparation + sample.firstChunkLatency)
+    }
+
     @Test("Streaming chat returns tokens from live server", .enabled(if: RapidMLXIntegrationTests.isEnabled))
     func streamingIntegration() async throws {
         let client = RapidMLXClient()

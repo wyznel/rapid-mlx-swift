@@ -1,5 +1,9 @@
 # Swift client benchmarks
 
+For live time to first token (TTFT) from a Swift app, call
+[`RapidMLXClient.benchmarkTTFT`](../README.md#measuring-time-to-first-token).
+The offline replay below measures complete responses and excludes model generation.
+
 The mixed replay took **11.9% less time** on this Mac. It runs a text chat followed by a tool chat with 256 argument fragments. The long tool stress case is measured separately. The benchmark uses an in-memory URLProtocol to supply SSE responses to URLSession. It includes request encoding, mock request decoding, event delivery, tool execution and response assembly. It excludes real network delays and model inference.
 
 ## Measurements

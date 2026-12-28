@@ -95,6 +95,43 @@ for try await chunk in client.chatStream([.user("Tell me a story")]) {
 print() // newline after stream ends
 ```
 
+### Measuring time to first token
+
+Use `benchmarkTTFT` from an async context with a running Rapid-MLX server.
+Each call sends one separate streaming request, returns as soon as the first
+choice contains non-whitespace text, and cancels the remaining response.
+Use `chatStream` when you need the full reply.
+
+```swift
+import Foundation
+import RapidMLX
+
+let client = RapidMLXClient()
+let sample = try await client.benchmarkTTFT([.user("Say hello")], model: "default")
+
+print("TTFT", sample.timeToFirstToken.formatted(.units(allowed: [.milliseconds])))
+print("Request preparation", sample.requestPreparation)
+print("First chunk latency", sample.firstChunkLatency)
+print("First fragment", sample.firstToken)
+```
+
+| Property | What it measures |
+|----------|------------------|
+| `requestPreparation` | Time spent building and encoding the HTTP request |
+| `firstChunkLatency` | Time from dispatch to the first decoded chat chunk, including transport, server work and decoding |
+| `timeToFirstToken` | Total elapsed time from the start of preparation to the first visible text, including both intervals above |
+| `firstToken` | The original text fragment, including leading spaces. It can contain multiple model tokens |
+
+The three timings are Swift `Duration` values measured with a monotonic clock.
+Role-only, reasoning-only and tool-call chunks count toward first chunk latency.
+Only `choices[0].delta.content` with non-whitespace text completes the measurement.
+If the stream ends without it, the method throws `RapidMLXError.streamingError`.
+
+You can also pass a `ChatCompletionRequest` to `try await client.benchmarkTTFT(request)`.
+The client forces streaming and preserves the model, messages and tool settings.
+It never executes tools. To compare models, use the same prompt and record the
+first run separately because subsequent requests may reuse cached work.
+
 ### Tool calling
 
 > See [TOOL_CALLING_TUTORIAL.md](TOOL_CALLING_TUTORIAL.md) for the full guide.
@@ -162,6 +199,8 @@ print(response.firstText ?? "")
 | `chat(_:)` | Send a fully constructed `ChatCompletionRequest` |
 | `chatStream(_:model:)` | Stream raw `ChatCompletionChunk` tokens |
 | `chatStream(_:)` | Stream a fully constructed request |
+| `benchmarkTTFT(_:model:)` | Measure time to first visible text for an array of messages |
+| `benchmarkTTFT(_:)` | Measure time to first visible text for a full chat request |
 | `chatStreamEvents(_:)` | Stream high-level `ChatStreamEvent` values with automatic delta accumulation |
 | `chatWithTools(_:)` | Streaming tool execution loop with automatic multi-round handling |
 | `chatWithTools(_:) async throws` | Non-streaming tool execution loop returning the final response |
@@ -180,6 +219,7 @@ print(response.firstText ?? "")
 | `ChatCompletionResponse` | Server response containing an array of `choices` |
 | `ChatChoice` | A single completion choice with `index`, `message`, and `finishReason` |
 | `ChatCompletionChunk` | A single SSE chunk during streaming |
+| `TTFTBenchmark` | Timings and first visible text fragment from one streaming request |
 | `ChatStreamEvent` | High-level event: `.content`, `.toolCallsReady`, `.finished` |
 | `Tool` | A generic tool definition combining schema and an execution closure |
 | `ChatCompletionTool` | The low-level JSON payload representation of a tool |

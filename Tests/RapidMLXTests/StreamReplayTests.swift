@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import RapidMLX
+import RapidMLX
 
 // Each request selects its own fixture so tests can run concurrently.
 private final class StreamReplay: URLProtocol {
@@ -34,6 +34,23 @@ private final class StreamReplay: URLProtocol {
             client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
             if model == "error" {
                 send("slow down")
+            } else if model == "timing" {
+                #expect(body["tool_choice"] as? String == "auto")
+                #expect(body["parallel_tool_calls"] as? Bool == false)
+                #expect((body["tools"] as? [Any])?.count == 1)
+                send(": heartbeat\n\n")
+                sendChunk(#"{"role":"assistant"}"#)
+                sendChunk(#"{"content":""}"#)
+                sendChunk(#"{"reasoning_content":"thinking"}"#)
+                sendChunk(#"{"content":" \n\t"}"#)
+                sendChunk(#"{"content":"  café 🌍"}"#)
+                // Reading past the first visible content would fail decoding.
+                send("data: malformed\n\n")
+            } else if model == "tool-only" {
+                sendChunk(#"{"tool_calls":[{"index":0,"id":"call1","function":{"name":"answer"}}]}"#, finish: "tool_calls")
+                send("data: [DONE]\n\n")
+            } else if model == "malformed" {
+                send("data: malformed\n\n")
             } else if messages.last?["role"] as? String == "tool" {
                 #expect(messages.last?["tool_call_id"] as? String == "call1")
                 #expect(messages.last?["content"] as? String == "42")
@@ -73,6 +90,53 @@ struct StreamReplayTests {
         config.protocolClasses = [StreamReplay.self]
         let session = URLSession(configuration: config)
         return (RapidMLXClient(apiKey: "key", session: session), session)
+    }
+
+    @Test("TTFT includes preparation and first chunk latency when text arrives immediately")
+    func immediateText() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+        let sample: TTFTBenchmark = try await client.benchmarkTTFT([.user("test")])
+        #expect(sample.firstToken == "first")
+        #expect(sample.requestPreparation >= .zero)
+        #expect(sample.firstChunkLatency >= .zero)
+        #expect(sample.timeToFirstToken == sample.requestPreparation + sample.firstChunkLatency)
+    }
+
+    @Test("TTFT skips metadata and blank deltas, preserves request options and stops at visible text")
+    func delayedText() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+        let request = ChatCompletionRequest(
+            model: "timing", messages: [.user("test")], stream: false,
+            tools: [.init(function: .init(name: "answer"))],
+            toolChoice: .auto, parallelToolCalls: false
+        )
+        let sample = try await client.benchmarkTTFT(request)
+        #expect(sample.firstToken == "  café 🌍")
+        #expect(sample.timeToFirstToken > sample.requestPreparation + sample.firstChunkLatency)
+    }
+
+    @Test("TTFT distinguishes missing text, HTTP errors and malformed chunks")
+    func timingErrors() async throws {
+        let (client, session) = makeClient()
+        defer { session.invalidateAndCancel() }
+        do {
+            _ = try await client.benchmarkTTFT([.user("test")], model: "tool-only")
+            Issue.record("Expected an error for a tool-only stream")
+        } catch RapidMLXError.streamingError(let message) {
+            #expect(message.contains("without visible text"))
+        }
+        do {
+            _ = try await client.benchmarkTTFT([.user("test")], model: "error")
+            Issue.record("Expected an HTTP error")
+        } catch RapidMLXError.httpError(let code, let body) {
+            #expect(code == 429)
+            #expect(body == "slow down")
+        }
+        await #expect(throws: DecodingError.self) {
+            try await client.benchmarkTTFT([.user("test")], model: "malformed")
+        }
     }
 
     @Test("Tool rounds emit one ready event, then only the final message", arguments: ["normal", "fallback"])
