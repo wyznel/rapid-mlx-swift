@@ -2,12 +2,12 @@
 > This project is not directly affiliated with [RapidMLX](https://github.com/raullenchai/Rapid-MLX), it is developed and maintained independently.
 # RapidMLX Swift
 
-A lightweight Swift client for interacting with the [RapidMLX](https://github.com/raullenchai/Rapid-MLX) api.
+A macOS-only Swift client for the [Rapid-MLX](https://github.com/raullenchai/Rapid-MLX) HTTP API.
 
 ## Requirements
 
 - Swift 6.3+
-- macOS 15+ / iOS 16+
+- macOS 15+
 
 ## Installation
 
@@ -23,8 +23,7 @@ dependencies: [
 
 ### Quick start
 
-Start Rapid-MLX on your Mac first. On a physical iOS device, set `baseURL`
-to the reachable address of the server on your Mac.
+Start Rapid-MLX on your Mac first. The client defaults to `http://localhost:8000/v1`.
 
 ```swift
 import RapidMLX
@@ -48,11 +47,10 @@ let client = RapidMLXClient(
 )
 ```
 
-### Server management on macOS
+### Server management
 
 Local process and model management methods require the Rapid-MLX executable
-at `~/.local/bin/rapid-mlx`. The HTTP client, including health checks and
-TTFT measurements, works on both macOS and iOS.
+at `~/.local/bin/rapid-mlx`.
 
 ```swift
 // Start a local server process
@@ -209,8 +207,8 @@ print(response.firstText ?? "")
 | `chatWithTools(_:)` | Streaming tool execution loop with automatic multi-round handling |
 | `chatWithTools(_:) async throws` | Non-streaming tool execution loop returning the final response |
 | `listModels(showOnlyAliases:)` | Query cached models on the server |
-| `serve(model:)` | Start a local Rapid-MLX server and wait for readiness on macOS |
-| `stopServe()` | Stop the local Rapid-MLX server process on macOS |
+| `serve(model:)` | Start a local Rapid-MLX server and wait for readiness |
+| `stopServe()` | Stop the local Rapid-MLX server process |
 | `getHealth()` | Get the health status of the server |
 | `getSimpleStatus()` | Check if a model is ready and get its name |
 

@@ -19,6 +19,8 @@ public actor RapidMLXClient {
     #if os(macOS)
     private var loaded_model: String? = ""
     var process: Process?
+    #else
+    #error("RapidMLX requires macOS 15 or later.")
     #endif
     
     public init(
