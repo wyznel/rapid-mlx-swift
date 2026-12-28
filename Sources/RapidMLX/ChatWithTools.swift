@@ -29,100 +29,30 @@ extension RapidMLXClient {
     /// - Returns: A stream of ``ChatStreamEvent`` values.
     private nonisolated func chatWithTools(
         _ body: ChatCompletionRequest,
-        model: String,
         tools: [any ToolProtocol],
         maxRounds: Int = 10
     ) -> AsyncThrowingStream<ChatStreamEvent, Swift.Error> {
-        let capturedSelf = self
-        
-        
-        
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    var messages = body.messages
-                    let executableTools: [String: any ExecutableTool] = Dictionary(
-                        tools.compactMap { tool in
-                            guard let executableTool = tool as? any ExecutableTool,
-                                  let name = executableTool.name else {
-                                return nil
-                            }
-                            return (name, executableTool)
-                        },
-                        uniquingKeysWith: { first, _ in first }
-                    )
-
-                    for _ in 0..<maxRounds {
-                        let request = ChatCompletionRequest(
-                            model: body.model,
-                            messages: messages,
-                            tools: body.tools,
-                            toolChoice: body.toolChoice,
-                            parallelToolCalls: body.parallelToolCalls
-                        )
-
-                        var assistantMessage: ChatMessage?
-
-                        for try await event in capturedSelf.chatStreamEvents(request) {
-                            switch event {
-                            case .content(let token):
-                                continuation.yield(.content(token))
-
-                            case .toolCallsReady(let calls):
-                                continuation.yield(.toolCallsReady(calls))
-
-                            case .finished(let message):
-                                assistantMessage = message
-                            }
-                        }
-
-                        guard let message = assistantMessage else {
-                            break
-                        }
-
-                        guard let toolCalls = message.toolCalls, !toolCalls.isEmpty else {
-                            // No tool calls -- this is the final text response.
-                            continuation.yield(.finished(message))
-                            continuation.finish()
-                            return
-                        }
-
-                        // Append the assistant message (with tool calls) to history.
-                        messages.append(message)
-
-                        // Execute each tool call and append results.
-                        for toolCall in toolCalls {
-                            do {
-                                guard let executableTool = executableTools[toolCall.function.name] else {
-                                    throw RapidMLXError.toolCallError("Unknown tool called by model: \(toolCall.function.name)")
-                                }
-                                let result = try await executableTool.execute(arguments: toolCall.function.arguments)
-                                messages.append(
-                                    .toolResult(callId: toolCall.id, content: result)
-                                )
-                            } catch {
-                                if error is CancellationError {
-                                    throw error
-                                }
-                                let errorJSON = Self.toolErrorResult(error)
-                                messages.append(
-                                    .toolResult(callId: toolCall.id, content: errorJSON)
-                                )
-                            }
-                        }
-
-                        // Loop continues: next round will send tool results to the model.
-                    }
-
-                    // maxRounds exhausted -- finish with whatever we have.
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
+        Self.makeStream { continuation in
+            var messages = body.messages
+            let executableTools = Self.indexTools(tools)
+            for _ in 0..<maxRounds {
+                let request = ChatCompletionRequest(
+                    model: body.model,
+                    messages: messages,
+                    tools: body.tools,
+                    toolChoice: body.toolChoice,
+                    parallelToolCalls: body.parallelToolCalls
+                )
+                let message = try await self.streamMessage(request, into: continuation)
+                guard let calls = message.toolCalls, !calls.isEmpty else {
+                    continuation.yield(.finished(message))
+                    return
                 }
-            }
 
-            continuation.onTermination = { @Sendable _ in
-                task.cancel()
+                messages.append(message)
+                for call in calls {
+                    messages.append(try await Self.execute(call, using: executableTools))
+                }
             }
         }
     }
@@ -148,7 +78,7 @@ extension RapidMLXClient {
             toolChoice: toolChoice,
             parallelToolCalls: parallelToolCalls
         )
-        return chatWithTools(request, model: model, tools: tools, maxRounds: maxRounds)
+        return chatWithTools(request, tools: tools, maxRounds: maxRounds)
     }
 
     // MARK: - Non-streaming tool execution loop
@@ -169,16 +99,7 @@ extension RapidMLXClient {
         maxRounds: Int = 10
     ) async throws -> ChatCompletionResponse {
         var messages = body.messages
-        let executableTools: [String: any ExecutableTool] = Dictionary(
-            tools.compactMap { tool in
-                guard let executableTool = tool as? any ExecutableTool,
-                      let name = executableTool.name else {
-                    return nil
-                }
-                return (name, executableTool)
-            },
-            uniquingKeysWith: { first, _ in first }
-        )
+        let executableTools = Self.indexTools(tools)
 
         for _ in 0..<maxRounds {
             let request = ChatCompletionRequest(
@@ -200,25 +121,8 @@ extension RapidMLXClient {
                 messages.append(assistantMessage)
             }
 
-            // Execute each tool call and append results.
-            for toolCall in toolCalls {
-                do {
-                    guard let executableTool = executableTools[toolCall.function.name] else {
-                        throw RapidMLXError.toolCallError("Unknown tool called by model: \(toolCall.function.name)")
-                    }
-                    let result = try await executableTool.execute(arguments: toolCall.function.arguments)
-                    messages.append(
-                        .toolResult(callId: toolCall.id, content: result)
-                    )
-                } catch {
-                    if error is CancellationError {
-                        throw error
-                    }
-                    let errorJSON = Self.toolErrorResult(error)
-                    messages.append(
-                        .toolResult(callId: toolCall.id, content: errorJSON)
-                    )
-                }
+            for call in toolCalls {
+                messages.append(try await Self.execute(call, using: executableTools))
             }
         }
 
@@ -253,6 +157,33 @@ extension RapidMLXClient {
         )
         
         return try await chatWithTools(request, tools: tools, maxRounds: maxRounds)
+    }
+
+    private static func indexTools(_ tools: [any ToolProtocol]) -> [String: any ExecutableTool] {
+        var index: [String: any ExecutableTool] = [:]
+        index.reserveCapacity(tools.count)
+        for case let tool as any ExecutableTool in tools {
+            if let name = tool.name, index[name] == nil {
+                index[name] = tool
+            }
+        }
+        return index
+    }
+
+    private static func execute(
+        _ call: ToolCall, using tools: [String: any ExecutableTool]
+    ) async throws -> ChatMessage {
+        try Task.checkCancellation()
+        do {
+            guard let tool = tools[call.function.name] else {
+                throw RapidMLXError.toolCallError("Unknown tool called by model: \(call.function.name)")
+            }
+            let result = try await tool.execute(arguments: call.function.arguments)
+            return .toolResult(callId: call.id, content: result)
+        } catch {
+            if error is CancellationError { throw error }
+            return .toolResult(callId: call.id, content: toolErrorResult(error))
+        }
     }
 
     private nonisolated static func toolErrorResult(_ error: Error) -> String {

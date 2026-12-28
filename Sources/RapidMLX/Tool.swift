@@ -114,11 +114,49 @@ extension Tool: ExecutableTool {
 
 extension Array where Element == any ToolProtocol {
     public func toChatCompletionTools() throws -> [ChatCompletionTool] {
-        return try self.map { toolProtocol in
-            // ToolProtocol's schema natively uses `any (Codable & Sendable)`, but AnyCodable encoding can be tricky.
-            // Since we know schemaValue is JSONValue (or encodable as such), we can just encode it.
-            let encoded = try JSONEncoder().encode(toolProtocol.schema)
+        try map { tool in
+            let schema = tool.schema
+            if let value = schema as? JSONValue, let definition = value.completionTool {
+                return definition
+            }
+
+            // Preserve Codable behavior and errors for custom or malformed schemas.
+            let encoded = try JSONEncoder().encode(schema)
             return try JSONDecoder().decode(ChatCompletionTool.self, from: encoded)
+        }
+    }
+}
+
+private extension JSONValue {
+    var completionTool: ChatCompletionTool? {
+        guard case .object(let schema) = self,
+              case .string(let type) = schema["type"],
+              case .object(let function) = schema["function"],
+              case .string(let name) = function["name"],
+              isJSONEncodable() else { return nil }
+
+        let description: String?
+        switch function["description"] {
+        case .string(let text): description = text
+        case .null, nil: description = nil
+        default: return nil
+        }
+        let parameters = function["parameters"]
+        return ChatCompletionTool(type: type, function: FunctionDefinition(
+            name: name,
+            description: description,
+            parameters: parameters == .null ? nil : parameters
+        ))
+    }
+
+    // Fall back to Foundation for non-finite numbers and unusually deep schemas.
+    func isJSONEncodable(depth: Int = 0) -> Bool {
+        guard depth < 512 else { return false }
+        switch self {
+        case .number(let number): return number.isFinite
+        case .object(let fields): return fields.values.allSatisfy { $0.isJSONEncodable(depth: depth + 1) }
+        case .array(let items): return items.allSatisfy { $0.isJSONEncodable(depth: depth + 1) }
+        default: return true
         }
     }
 }

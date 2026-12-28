@@ -85,3 +85,42 @@ struct TransportAndStreamingTests {
         }
     }
 }
+
+private final class ModelListReplay: URLProtocol {
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        let url = request.url!
+        let ids = url.host == "mixed.test" ? ["community/model", "alias"] : ["community/model"]
+        let models = ids.map { id in
+            """
+            {"id":"\(id)","object":"model","created":0,"owned_by":"test","is_hybrid":false,\
+            "is_moe":false,"tool_call_parser":"hermes","reasoning_parser":"qwen3",\
+            "modality":"text","context_window":1024,"capabilities":["text","tools"]}
+            """
+        }
+        let body = #"{"object":"list","data":[\#(models.joined(separator: ","))]}"#
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+}
+
+extension TransportAndStreamingTests {
+    @Test("Alias filtering supports repository-only and mixed model lists", arguments: ["mixed", "repo"])
+    func modelAliases(server: String) async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [ModelListReplay.self]
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        let client = RapidMLXClient(baseURL: URL(string: "http://\(server).test/v1")!, session: session)
+        let all = try await client.listModels().models
+        let aliases = try await client.listModels(showOnlyAliases: true).models
+        let expected = server == "mixed" ? ["alias"] : []
+        #expect(all.map(\.id) == ["community/model"] + expected)
+        #expect(aliases.map(\.id) == expected)
+    }
+}

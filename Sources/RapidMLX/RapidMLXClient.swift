@@ -49,21 +49,8 @@ public actor RapidMLXClient {
     }
     
     public func chat(_ body: ChatCompletionRequest) async throws -> ChatCompletionResponse {
-        let url = Self.apiURL(baseURL: baseURL, path: "chat/completions")
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        
-        if let apiKey, !apiKey.isEmpty {
-            request
-                .setValue(
-                    "Bearer \(apiKey)",
-                    forHTTPHeaderField: "Authorization"
-                )
-        }
-        
-        request.httpBody = try encoder.encode(body)
-        
+        let request = try chatRequest(body)
+
         let data: Data
         let response: URLResponse
         do {
@@ -114,6 +101,47 @@ public actor RapidMLXClient {
     public nonisolated func chatStream(
         _ body: ChatCompletionRequest
     ) -> AsyncThrowingStream<ChatCompletionChunk, Error> {
+        Self.makeStream { continuation in
+            try await self.consumeStream(body) { chunk in
+                continuation.yield(chunk)
+            }
+        }
+    }
+
+    private nonisolated func chatRequest(_ body: ChatCompletionRequest) throws -> URLRequest {
+        let url = Self.apiURL(baseURL: baseURL, path: "chat/completions")
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let apiKey, !apiKey.isEmpty {
+            request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+        request.httpBody = try encoder.encode(body)
+        return request
+    }
+
+    // Each public stream owns a single producer, including automatic tool rounds.
+    static func makeStream<Element: Sendable>(
+        _ produce: @escaping @Sendable (AsyncThrowingStream<Element, Error>.Continuation) async throws -> Void
+    ) -> AsyncThrowingStream<Element, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    try await produce(continuation)
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private nonisolated func consumeStream(
+        _ body: ChatCompletionRequest,
+        onChunk: (ChatCompletionChunk) -> Void
+    ) async throws {
+        try Task.checkCancellation()
         let streamBody = ChatCompletionRequest(
             model: body.model,
             messages: body.messages,
@@ -122,85 +150,41 @@ public actor RapidMLXClient {
             toolChoice: body.toolChoice,
             parallelToolCalls: body.parallelToolCalls
         )
-        
-        let url = Self.apiURL(baseURL: baseURL, path: "chat/completions")
-        let currentEncoder = encoder
-        let currentDecoder = decoder
-        let currentApiKey = apiKey
-        let currentSession = session
-        
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    var request = URLRequest(url: url)
-                    request.httpMethod = "POST"
-                    request
-                        .setValue(
-                            "application/json",
-                            forHTTPHeaderField: "Content-Type"
-                        )
-                    request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-                    
-                    if let apiKey = currentApiKey, !apiKey.isEmpty {
-                        request
-                            .setValue(
-                                "Bearer \(apiKey)",
-                                forHTTPHeaderField: "Authorization"
-                            )
-                    }
-                    
-                    request.httpBody = try currentEncoder.encode(streamBody)
-                    
-                    let bytes: URLSession.AsyncBytes
-                    let response: URLResponse
-                    do {
-                        (bytes, response) = try await currentSession.bytes(for: request)
-                    } catch {
-                        throw Self.transportError(for: error)
-                    }
-                    
-                    guard let httpResponse = response as? HTTPURLResponse else {
-                        throw RapidMLXError.invalidResponse
-                    }
-                    
-                    guard (200...299).contains(httpResponse.statusCode) else {
-                        var errorData = Data()
-                        for try await byte in bytes {
-                            errorData.append(byte)
-                        }
-                        let errorBody = String(data: errorData, encoding: .utf8)
-                        throw RapidMLXError.httpError(
-                            statusCode: httpResponse.statusCode,
-                            body: errorBody
-                        )
-                    }
-                    
-                    streamingLoop: for try await line in bytes.lines {
-                        if let event = try Self.parseSSELine(
-                            line,
-                            decoder: currentDecoder
-                        ) {
-                            switch event {
-                            case .chunk(let chunk):
-                                continuation.yield(chunk)
-                            case .done:
-                                break streamingLoop
-                            }
-                        }
-                    }
-                    
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
+        var request = try chatRequest(streamBody)
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+
+        let bytes: URLSession.AsyncBytes
+        let response: URLResponse
+        do {
+            (bytes, response) = try await session.bytes(for: request)
+        } catch {
+            throw Self.transportError(for: error)
+        }
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            throw RapidMLXError.invalidResponse
+        }
+        guard (200...299).contains(httpResponse.statusCode) else {
+            var errorData = Data()
+            for try await byte in bytes {
+                errorData.append(byte)
             }
-            
-            continuation.onTermination = { @Sendable _ in
-                task.cancel()
+            throw RapidMLXError.httpError(
+                statusCode: httpResponse.statusCode,
+                body: String(data: errorData, encoding: .utf8)
+            )
+        }
+
+        for try await line in bytes.lines {
+            try Task.checkCancellation()
+            guard let event = try Self.parseSSELine(line, decoder: decoder) else { continue }
+            switch event {
+            case .chunk(let chunk): onChunk(chunk)
+            case .done: return
             }
         }
     }
-    
+
     // MARK: - SSE parsing
     
     enum SSEEvent {
@@ -212,28 +196,14 @@ public actor RapidMLXClient {
         _ line: String,
         decoder: JSONDecoder
     ) throws -> SSEEvent? {
-        guard !line.isEmpty, !line.hasPrefix(":") else {
-            return nil
-        }
-        
-        guard line.hasPrefix("data:") else {
-            return nil
-        }
-        
-        var payload = String(line.dropFirst(5))
-        if payload.first == " " {
-            payload.removeFirst()
-        }
-        
-        if payload == "[DONE]" {
-            return .done
-        }
-        
-        guard let data = payload.data(using: .utf8) else {
-            throw RapidMLXError.streamingError("Invalid UTF-8 in SSE payload")
-        }
-        
-        let chunk = try decoder.decode(ChatCompletionChunk.self, from: data)
+        let bytes = line.utf8
+        guard bytes.starts(with: "data:".utf8) else { return nil }
+
+        var payload = bytes.dropFirst(5)
+        if payload.first == UInt8(ascii: " ") { payload = payload.dropFirst() }
+        if payload.elementsEqual("[DONE]".utf8) { return .done }
+
+        let chunk = try decoder.decode(ChatCompletionChunk.self, from: Data(payload))
         return .chunk(chunk)
     }
     
@@ -287,14 +257,14 @@ public actor RapidMLXClient {
     /// Streams chat completions as high-level events, automatically accumulating
     /// tool call deltas internally.
     ///
-    /// This wraps ``chatStream(_:)-7e1xp`` with a ``ChunkAccumulator`` so consumers
+    /// This uses the same parser as ``chatStream(_:)`` with a ``ChunkAccumulator`` so consumers
     /// do not need to manually reassemble tool call deltas.
     ///
     /// ```swift
     /// for try await event in client.chatStreamEvents(request) {
     ///     switch event {
     ///     case .content(let token): print(token, terminator: "")
-    ///     case .toolCallsReady(let calls): // execute tools
+    ///     case .toolCallsReady(let calls): // Tools have been called, can then choose to show that in output.
     ///     case .finished(let msg): history.append(msg)
     ///     }
     /// }
@@ -302,49 +272,39 @@ public actor RapidMLXClient {
     public nonisolated func chatStreamEvents(
         _ body: ChatCompletionRequest
     ) -> AsyncThrowingStream<ChatStreamEvent, Error> {
-        let rawStream = chatStream(body)
-        
-        return AsyncThrowingStream { continuation in
-            let task = Task {
-                do {
-                    var accumulator = ChunkAccumulator()
-                    var emittedToolCallsReady = false
-                    
-                    for try await chunk in rawStream {
-                        accumulator.append(chunk)
-                        
-                        if let token = chunk.firstContentToken {
-                            continuation.yield(.content(token))
-                        }
-                        
-                        if chunk.isToolCallFinish {
-                            let message = accumulator.message
-                            if let toolCalls = message.toolCalls, !toolCalls.isEmpty {
-                                continuation.yield(.toolCallsReady(toolCalls))
-                                emittedToolCallsReady = true
-                            }
-                        }
-                    }
-                    
-                    let message = accumulator.message
-                    if !emittedToolCallsReady,
-                       let toolCalls = message.toolCalls,
-                       !toolCalls.isEmpty {
-                        continuation.yield(.toolCallsReady(toolCalls))
-                    }
-                    continuation.yield(.finished(message))
-                    continuation.finish()
-                } catch {
-                    continuation.finish(throwing: error)
-                }
-            }
-            
-            continuation.onTermination = { @Sendable _ in
-                task.cancel()
-            }
+        Self.makeStream { continuation in
+            let message = try await self.streamMessage(body, into: continuation)
+            continuation.yield(.finished(message))
         }
     }
-    
+
+    /// Forward incremental events directly. The caller decides whether this round is final.
+    nonisolated func streamMessage(
+        _ body: ChatCompletionRequest,
+        into continuation: AsyncThrowingStream<ChatStreamEvent, Error>.Continuation
+    ) async throws -> ChatMessage {
+        var accumulator = ChunkAccumulator()
+        var emittedToolCallsReady = false
+        try await consumeStream(body) { chunk in
+            accumulator.append(chunk)
+            if let token = chunk.firstContentToken {
+                continuation.yield(.content(token))
+            }
+            if chunk.isToolCallFinish, !emittedToolCallsReady,
+               let calls = accumulator.message.toolCalls, !calls.isEmpty {
+                continuation.yield(.toolCallsReady(calls))
+                emittedToolCallsReady = true
+            }
+        }
+
+        try Task.checkCancellation()
+        let message = accumulator.message
+        if !emittedToolCallsReady, let calls = message.toolCalls, !calls.isEmpty {
+            continuation.yield(.toolCallsReady(calls))
+        }
+        return message
+    }
+
     /// Convenience overload that builds a ``ChatCompletionRequest`` for you.
     public nonisolated func chatStreamEvents(
         _ messages: [ChatMessage],
@@ -367,7 +327,7 @@ public actor RapidMLXClient {
 
 extension RapidMLXClient {
     /// Builds an API URL while accepting both server-root and `/v1` base URLs.
-    /// This keeps existing callers that pass `http://host:8000` working while
+    /// This keeps existing callers that pass `http://localhost:8000` working while
     /// making the documented `/v1` default unambiguous.
     static func apiURL(baseURL: URL, path: String) -> URL {
         let normalizedPath = path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))

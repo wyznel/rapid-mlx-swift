@@ -58,12 +58,12 @@ struct ModelsTests {
     @Test("List models works", .enabled(if: RapidMLXIntegrationTests.isEnabled))
     func listModelsWorks() async throws {
         let client = RapidMLXClient()
-        let modelResponse: ListModelResponse = try await client.listModels(showOnlyAliases: true)
-        
-        let Models: [Model] = modelResponse.models
-        
-        #expect(Models.count > 0)
-        
+        let models = try await client.listModels().models
+        let aliases = try await client.listModels(showOnlyAliases: true).models
+
+        #expect(!models.isEmpty, "Check that Rapid-MLX is serving a model on localhost:8000")
+        // A server started with an HF repository ID may have no aliases.
+        #expect(aliases.map(\.id) == models.map(\.id).filter { !$0.contains("/") })
     }
 }
 
