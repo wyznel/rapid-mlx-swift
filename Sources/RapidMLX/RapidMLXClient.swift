@@ -16,9 +16,10 @@ public actor RapidMLXClient {
     public let decoder: JSONDecoder
     
     
+    #if os(macOS)
     private var loaded_model: String? = ""
-    
     var process: Process?
+    #endif
     
     public init(
         baseURL: URL = URL(string: "http://localhost:8000/v1")!,
@@ -423,9 +424,9 @@ extension RapidMLXClient {
     }
 }
 
-
+#if os(macOS)
 extension RapidMLXClient {
-    
+
     @discardableResult
     func runCommand(arguments: [String]) throws -> String {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -689,6 +690,8 @@ extension RapidMLXClient {
     }
     
 }
+
+#endif
 
 // MARK: - Easy calling to endpoint
 extension RapidMLXClient {

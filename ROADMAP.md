@@ -97,16 +97,25 @@ Finish adding tool calling support, with the API simplified to a single top-leve
 - `chatWithTools` for high-level automatic tool execution (streaming and non-streaming).
 - `chatStreamEvents` for structured streaming with automatic delta accumulation.
 - `ChatStreamEvent` enum (`.content`, `.toolCallsReady`, `.finished`) for consuming streams without manual delta accumulation.
-- Generic `Tool<Input, Output>` type storing both schema and execution logic.
+- `ToolHandler` closure for executing tool calls.
 - `ToolCall.decodedArguments()` generic helper for typed argument parsing.
 - `toolCallError` case added to `RapidMLXError`.
 - All new APIs are additive; existing low-level `chatStream` API unchanged.
+
+### v0.4.0
+
+#### Delivered
+
+- Public `benchmarkTTFT` methods for measuring time to first visible text.
+- Generic `Tool<Input, Output>` definitions with execution closures and `ChatCompletionTool` for request schemas.
+- Faster streaming tool argument assembly and schema conversion.
+- Server health checks and macOS-only local process and model management.
 
 ---
 
 ## Upcoming versions
 
-### v0.4.0
+### Embeddings
 
 #### Goal
 
@@ -216,8 +225,8 @@ Declare a stable core API.
 | `0.1.5.1` | Model listing bug fix | Released |
 | `0.2.0` | Streaming, ergonomics, convenience APIs | Released |
 | `0.3.0` | Tool calling | Released |
-| `0.3.1` | Tool calling ergonomics | Released |
-| `0.4.0` | Embeddings | Planned |
+| `0.4.0` | TTFT, typed tools, streaming performance and server management | Released |
+| TBD | Embeddings | Planned |
 | `0.5.0` | Responses API | Planned |
 | `0.6.0` | Multimodal foundations | Planned |
 | `0.7.0` | API stabilization | Planned |

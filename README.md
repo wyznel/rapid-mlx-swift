@@ -15,7 +15,7 @@ Add the package to your `Package.swift` dependencies:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/wyznel/rapid-mlx-swift.git", from: "0.3.0")
+    .package(url: "https://github.com/wyznel/rapid-mlx-swift.git", from: "0.4.0")
 ]
 ```
 
@@ -23,12 +23,13 @@ dependencies: [
 
 ### Quick start
 
+Start Rapid-MLX on your Mac first. On a physical iOS device, set `baseURL`
+to the reachable address of the server on your Mac.
+
 ```swift
 import RapidMLX
 
 let client = RapidMLXClient()
-
-try? await client.serve(model: "qwen3.5-4b-4bitar")
 
 let response = try await client.chat([
     .system("You are a helpful assistant."),
@@ -47,8 +48,11 @@ let client = RapidMLXClient(
 )
 ```
 
-### Server management
-You can manage the local Rapid-MLX server process directly from Swift:
+### Server management on macOS
+
+Local process and model management methods require the Rapid-MLX executable
+at `~/.local/bin/rapid-mlx`. The HTTP client, including health checks and
+TTFT measurements, works on both macOS and iOS.
 
 ```swift
 // Start a local server process
@@ -205,8 +209,8 @@ print(response.firstText ?? "")
 | `chatWithTools(_:)` | Streaming tool execution loop with automatic multi-round handling |
 | `chatWithTools(_:) async throws` | Non-streaming tool execution loop returning the final response |
 | `listModels(showOnlyAliases:)` | Query cached models on the server |
-| `serve(model:)` | Start a local Rapid-MLX server process serving a specific model |
-| `stopServe()` | Stop the local Rapid-MLX server process |
+| `serve(model:)` | Start a local Rapid-MLX server and wait for readiness on macOS |
+| `stopServe()` | Stop the local Rapid-MLX server process on macOS |
 | `getHealth()` | Get the health status of the server |
 | `getSimpleStatus()` | Check if a model is ready and get its name |
 
